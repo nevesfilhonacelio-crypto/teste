@@ -19,6 +19,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local TweenService = game:GetService("TweenService")
 
 local LocalPlayer = Players.LocalPlayer
 local statusLabel = nil
@@ -52,6 +53,7 @@ local espObjects = {}
 local antiBeastCooldown = 0
 local antiAFKNext = 0
 local lastMinigameShot = 0
+local activeTween = nil
 
 -- ============================================================
 -- Helpers gerais
@@ -141,17 +143,37 @@ local function isHacked(model)
 	end
 	local function flagName(name)
 		local n = tostring(name):lower()
-		return n:find("hack") or n:find("complete") or n:find("done") or n:find("finish")
+		return n:find("hack") or n:find("complete") or n:find("done") or n:find("finish") or n:find("solved")
 	end
 	for k, v in pairs(model:GetAttributes()) do
-		if flagName(k) and v == true then
-			return true
+		if flagName(k) then
+			if v == true then
+				return true
+			end
+			if type(v) == "number" and v >= 1 then
+				return true
+			end
 		end
 	end
+	local hasPrompt = false
+	local promptEnabled = false
 	for _, d in ipairs(model:GetDescendants()) do
 		if d:IsA("BoolValue") and d.Value == true and flagName(d.Name) then
 			return true
 		end
+		if (d:IsA("IntValue") or d:IsA("NumberValue")) and d.Value >= 1 and flagName(d.Name) then
+			return true
+		end
+		if d:IsA("ProximityPrompt") then
+			hasPrompt = true
+			if d.Enabled then
+				promptEnabled = true
+			end
+		end
+	end
+	-- Depois de hackeado o jogo normalmente desliga o prompt do PC.
+	if hasPrompt and not promptEnabled then
+		return true
 	end
 	return false
 end
@@ -314,25 +336,66 @@ local function triggerPrompts(model, hold)
 	return triggered
 end
 
-local function teleportToComputer(model)
+-- Move o personagem de forma suave (tween proporcional a distancia) para
+-- evitar mudancas bruscas de posicao que o anticheat do jogo detecta.
+local function moveToCFrame(targetCFrame)
 	local hrp = getHRP()
-	local part = computerPart(model)
-	if not hrp or not part then
+	if not hrp then
 		return false
 	end
-	local offset = part.CFrame.LookVector * 5
-	hrp.CFrame = CFrame.new(part.Position + offset) * CFrame.Angles(0, math.atan2(offset.X, offset.Z), 0)
+	local dist = (targetCFrame.Position - hrp.Position).Magnitude
+	if dist < 1 then
+		return true
+	end
+	local duration = math.clamp(dist / 80, 0.35, 3.5)
+	if activeTween then
+		pcall(function()
+			activeTween:Cancel()
+		end)
+		activeTween = nil
+	end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+	end)
+	local done = false
+	local ok = pcall(function()
+		local tween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = targetCFrame })
+		activeTween = tween
+		tween.Completed:Connect(function()
+			done = true
+		end)
+		tween:Play()
+	end)
+	if not ok then
+		pcall(function()
+			hrp.CFrame = targetCFrame
+		end)
+		return true
+	end
+	local t0 = os.clock()
+	while not done and hrp.Parent and os.clock() - t0 < duration + 0.5 do
+		task.wait(0.03)
+	end
+	activeTween = nil
 	return true
 end
 
-local function teleportToExitDoor(door)
-	local hrp = getHRP()
-	local part = doorPart(door)
-	if not hrp or not part then
+local function teleportToComputer(model)
+	local part = computerPart(model)
+	if not getHRP() or not part then
 		return false
 	end
-	hrp.CFrame = part.CFrame * CFrame.new(0, 0, 5)
-	return true
+	local offset = part.CFrame.LookVector * 5
+	local target = CFrame.new(part.Position + offset) * CFrame.Angles(0, math.atan2(offset.X, offset.Z), 0)
+	return moveToCFrame(target)
+end
+
+local function teleportToExitDoor(door)
+	local part = doorPart(door)
+	if not getHRP() or not part then
+		return false
+	end
+	return moveToCFrame(part.CFrame * CFrame.new(0, 0, 5))
 end
 
 local function applyStats()
@@ -386,9 +449,7 @@ local function teleportToNextComputer()
 	if teleportToComputer(target) then
 		notify("Teleportado para computador.")
 		if State.AutoInteractE then
-			task.delay(0.3, function()
-				triggerPrompts(target, 0.3)
-			end)
+			triggerPrompts(target, 0.3)
 		end
 	end
 end
@@ -402,9 +463,7 @@ local function teleportToExitDoorManual()
 	if teleportToExitDoor(door) then
 		notify("Teleportado para ExitDoor.")
 		if State.AutoInteractE then
-			task.delay(0.3, function()
-				triggerPrompts(door, 0.6)
-			end)
+			triggerPrompts(door, 0.6)
 		end
 	end
 end
@@ -415,13 +474,33 @@ end
 
 local startFarm
 
+local function waitHackFinished(target, timeout)
+	farm.solving = true
+	local t0 = os.clock()
+	local lastPrompt = 0
+	while State.AutoFarm and not isHacked(target) and os.clock() - t0 < timeout do
+		local hum = getHumanoid()
+		if hum and hum.Health <= 0 then
+			break
+		end
+		-- So reenvia o E/prompt no inicio (para abrir o minigame).
+		-- Depois disso nao aperta mais E, para nao cancelar o minigame aberto.
+		if os.clock() - t0 < 2.5 and os.clock() - lastPrompt >= 0.8 then
+			lastPrompt = os.clock()
+			triggerPrompts(target, 0.2)
+		end
+		task.wait(0.1)
+	end
+	farm.solving = false
+	return isHacked(target)
+end
+
 local function farmLoop()
 	while State.AutoFarm do
 		local hrp = getHRP()
 		if not hrp then
 			task.wait(0.25)
 		else
-			farm.solving = true
 			local computers = getComputers()
 			local pending = {}
 			for _, comp in ipairs(computers) do
@@ -430,13 +509,6 @@ local function farmLoop()
 				end
 			end
 			local now = os.clock()
-			local allAttempted = true
-			for _, comp in ipairs(pending) do
-				if not farm.lastTry[comp] then
-					allAttempted = false
-					break
-				end
-			end
 			local target = nil
 			for _, comp in ipairs(pending) do
 				local last = farm.lastTry[comp]
@@ -445,39 +517,50 @@ local function farmLoop()
 					break
 				end
 			end
-			local door = nil
-			if allAttempted then
-				door = readyExitDoor()
-				if not door and #pending == 0 then
-					door = nearestExitDoor()
+			if #pending == 0 then
+				-- Todos os PCs concluidos: tenta sair pela porta pronta.
+				local door = readyExitDoor() or nearestExitDoor()
+				if door then
+					if teleportToExitDoor(door) then
+						task.wait(0.2)
+						triggerPrompts(door, 0.6)
+						local t0 = os.clock()
+						while State.AutoFarm and os.clock() - t0 < 2.0 do
+							task.wait(0.5)
+							triggerPrompts(door, 0.5)
+						end
+						task.wait(0.3)
+					end
+				else
+					task.wait(0.3)
 				end
-			end
-			if door then
-				teleportToExitDoor(door)
-				task.wait(0.35)
-				triggerPrompts(door, 0.6)
-				local t0 = os.clock()
-				while State.AutoFarm and os.clock() - t0 < 2.0 do
-					task.wait(0.5)
-					triggerPrompts(door, 0.5)
-				end
-				task.wait(0.3)
 			elseif target then
 				farm.lastTry[target] = os.clock()
-				if teleportToComputer(target) then
-					task.wait(0.35)
+				local hacked = isHacked(target)
+				if not hacked and teleportToComputer(target) then
+					task.wait(0.15)
 					triggerPrompts(target, 0.25)
-					local t0 = os.clock()
-					while State.AutoFarm and os.clock() - t0 < 3.0 do
-						if isHacked(target) then
-							break
-						end
-						task.wait(0.1)
+					-- Hackear um PC leva cerca de 1 minuto. Espera terminar
+					-- antes de ir para o proximo PC (limite de seguranca 75s).
+					hacked = waitHackFinished(target, 75)
+					if hacked then
+						notify("Computador hackeado.")
 					end
 					task.wait(0.15)
 				end
 			else
-				task.wait(0.3)
+				-- Todos os PCs pendentes foram tentados ha pouco;
+				-- tenta a porta pronta ou aguarda o cooldown.
+				local door = readyExitDoor()
+				if door then
+					if teleportToExitDoor(door) then
+						task.wait(0.2)
+						triggerPrompts(door, 0.6)
+						task.wait(1.0)
+					end
+				else
+					task.wait(0.3)
+				end
 			end
 		end
 	end
@@ -942,7 +1025,7 @@ end)
 RunService.Heartbeat:Connect(function()
 	local now = os.clock()
 	if State.AutoSolveMinigame or farm.solving then
-		if now - lastMinigameShot >= 0.01 then
+		if now - lastMinigameShot >= 0.1 then
 			lastMinigameShot = now
 			local remote = ReplicatedStorage:FindFirstChild("RemoteEvent")
 			if remote and remote:IsA("RemoteEvent") then
@@ -1002,11 +1085,15 @@ RunService.Heartbeat:Connect(function()
 						local door = readyExitDoor() or nearestExitDoor()
 						local dpart = door and doorPart(door)
 						if dpart then
-							hrp.CFrame = dpart.CFrame * CFrame.new(0, 0, 8)
-							notify("Anti Beast: teleportado para ExitDoor.")
+							task.spawn(function()
+								moveToCFrame(dpart.CFrame * CFrame.new(0, 0, 8))
+							end)
+							notify("Anti Beast: indo para ExitDoor.")
 						else
-							hrp.CFrame = CFrame.new(126, 4, -373)
-							notify("Anti Beast: teleportado para posicao segura.")
+							task.spawn(function()
+								moveToCFrame(CFrame.new(126, 4, -373))
+							end)
+							notify("Anti Beast: indo para posicao segura.")
 						end
 						break
 					end
